@@ -1,6 +1,7 @@
 # Epic Games Junk Cleaner
-# Always removes the legacy launcher (Program Files (x86)\Epic Games) and its leftover traces,
-# plus regeneratable caches, logs, and crash dumps from the redesigned launcher.
+# Removes the legacy launcher under Program Files (x86)\Epic Games and leftover legacy traces.
+# Does not delete the installed launcher in %LOCALAPPDATA%\Epic Games\Launcher
+# or Epic Online Services under %LOCALAPPDATA%\Epic Games\Epic Online Services.
 # If a file is still in use, Epic is closed and that delete is retried.
 # Writes epic.log next to this script (overwritten each run, newest lines first).
 # Closes on any key.
@@ -116,6 +117,21 @@ function Get-TreeSizeBytes {
     return [int64]$sum
 }
 
+function Test-ProtectedPath {
+    param([string]$Path)
+    if (-not $Path) { return $false }
+    $full = [System.IO.Path]::GetFullPath($Path)
+    $localEpic = [System.IO.Path]::GetFullPath((Join-Path $env:LOCALAPPDATA 'Epic Games'))
+    if ($full.Equals($localEpic, [System.StringComparison]::OrdinalIgnoreCase)) { return $true }
+    foreach ($name in @('Launcher', 'Epic Online Services')) {
+        $rootFull = [System.IO.Path]::GetFullPath((Join-Path $localEpic $name))
+        if ($full.Equals($rootFull, [System.StringComparison]::OrdinalIgnoreCase)) { return $true }
+        $prefix = $rootFull.TrimEnd('\') + '\'
+        if ($full.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase)) { return $true }
+    }
+    return $false
+}
+
 function Add-Result {
     param(
         [string]$Description,
@@ -228,6 +244,11 @@ function Remove-Junk {
 
     if (-not (Test-Path -LiteralPath $Path)) {
         Write-Out "  [skip] $Description (not found)" DarkGray
+        return
+    }
+
+    if (Test-ProtectedPath $Path) {
+        Write-Out "  [keep] $Description (installed launcher or Epic Online Services)" DarkGray
         return
     }
 
@@ -350,8 +371,8 @@ if (-not $WhatIf -and -not (Test-IsAdmin)) {
 Initialize-Log
 
 Write-Out "`n=== Epic Games Junk Cleaner ===" Cyan
-Write-Out "This always deletes the legacy launcher and leftover traces." Yellow
-Write-Out "It does not touch C:\Program Files\Epic Games (64-bit game installs) or your user game library."
+Write-Out "This deletes the legacy Program Files (x86) launcher and leftover traces." Yellow
+Write-Out "It does not touch %LOCALAPPDATA%\Epic Games\Launcher, Epic Online Services, or 64-bit game installs."
 if ($script:LogPath) {
     Write-Out "Log: $($script:LogPath) (newest entries at the top)" DarkGray
 }
@@ -384,15 +405,11 @@ foreach ($t in $targets) {
     Remove-Junk -Path $t.Path -Description $t.Desc -Recreate
 }
 
-# ── 2. EOS overlay cache and service logs ──────────────────────────────────
-Write-Out "`n[2] EOS overlay cache and service logs" Green
+# ── 2. EOS overlay browser cache only. Never the Epic Online Services install. ─
+Write-Out "`n[2] EOS overlay browser cache" Green
 $epicLocal = Join-Path $env:LOCALAPPDATA 'Epic Games'
 
 Remove-Junk -Path "$epicLocal\eosoverlay\browsercache" -Description 'EOS Overlay browser cache' -Recreate
-Remove-Junk -Path "$epicLocal\epic online services\mainservice\logs" -Description 'EOS MainService logs' -Recreate
-Remove-Junk -Path "$epicLocal\epic online services\installhelper\logs" -Description 'EOS InstallHelper logs' -Recreate
-Remove-Junk -Path "$epicLocal\epic online services\epiconlineserviceshost\logs" -Description 'EOS Host logs' -Recreate
-Remove-Junk -Path "$epicLocal\epic online services\bootstrapper\logs" -Description 'EOS Bootstrapper logs' -Recreate
 
 $progData = 'C:\ProgramData\Epic\EpicOnlineServices'
 foreach ($dir in @(
@@ -412,7 +429,6 @@ Remove-EmptyLegacyRoot
 
 $traces = @(
     @{ Path = (Join-Path $env:LOCALAPPDATA 'EpicGamesLauncher');           Desc = 'Legacy user data (EpicGamesLauncher)' }
-    @{ Path = (Join-Path $env:LOCALAPPDATA 'Epic Games\Launcher');          Desc = 'Legacy local Launcher folder' }
     @{ Path = (Join-Path $env:LOCALAPPDATA 'Epic Games\EpicGamesLauncher'); Desc = 'Legacy EpicGamesLauncher user folder' }
     @{ Path = (Join-Path $env:APPDATA 'EpicGamesLauncher');                  Desc = 'Legacy roaming EpicGamesLauncher' }
     @{ Path = 'C:\ProgramData\Epic\EpicGamesLauncher';                       Desc = 'Legacy ProgramData EpicGamesLauncher' }
