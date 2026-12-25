@@ -1,7 +1,8 @@
 # Epic Games Junk Cleaner
 # Always removes the legacy launcher (Program Files (x86)\Epic Games) and its leftover traces,
 # plus regeneratable caches, logs, and crash dumps from the redesigned launcher.
-# Reports what was actually deleted and how much space was regained.
+# If a file is still in use, Epic is closed and that delete is retried.
+# Writes epic.log next to this script (overwritten each run, newest lines first).
 # Closes on any key.
 
 param(
@@ -14,6 +15,9 @@ $ErrorActionPreference = 'Continue'
 $deletedItems = [System.Collections.Generic.List[object]]::new()
 $failedItems  = [System.Collections.Generic.List[object]]::new()
 $totalFreed   = 0.0
+$script:LogPath = $null
+$script:PendingLog = ''
+$script:LockSweepDone = $false
 
 function Test-IsAdmin {
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
@@ -21,9 +25,73 @@ function Test-IsAdmin {
     return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 }
 
+function Initialize-Log {
+    $dir = $null
+    if ($PSScriptRoot) {
+        $dir = $PSScriptRoot
+    } elseif ($PSCommandPath) {
+        $dir = Split-Path -Parent $PSCommandPath
+    } else {
+        $dir = (Get-Location).Path
+    }
+    $script:LogPath = Join-Path $dir 'epic.log'
+    try {
+        [System.IO.File]::WriteAllText($script:LogPath, '')
+    } catch {
+        $script:LogPath = $null
+        Write-Host "Could not write epic.log in ${dir}: $($_.Exception.Message)" -ForegroundColor Red
+    }
+}
+
+function Add-LogEntry {
+    param([AllowEmptyString()][string]$Text = '')
+    if (-not $script:LogPath) { return }
+    $lines = @($Text -split "`r`n|`n|`r", -1)
+    if ($lines.Count -eq 0) { $lines = @('') }
+    $stamp = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
+    $rendered = "[$stamp] $($lines[0])"
+    for ($i = 1; $i -lt $lines.Count; $i++) {
+        $rendered += "`r`n         $($lines[$i])"
+    }
+    $rendered += "`r`n"
+    try {
+        $existing = ''
+        if (Test-Path -LiteralPath $script:LogPath) {
+            $existing = [System.IO.File]::ReadAllText($script:LogPath)
+        }
+        [System.IO.File]::WriteAllText($script:LogPath, $rendered + $existing)
+    } catch {}
+}
+
+function Write-Out {
+    param(
+        [AllowEmptyString()][string]$Message = '',
+        [string]$Color = '',
+        [switch]$NoNewline
+    )
+    if ($NoNewline) {
+        if ($Color) { Write-Host $Message -ForegroundColor $Color -NoNewline }
+        else { Write-Host $Message -NoNewline }
+        $script:PendingLog += $Message
+        return
+    }
+    $full = $script:PendingLog + $Message
+    $script:PendingLog = ''
+    if ($Color) { Write-Host $Message -ForegroundColor $Color }
+    else { Write-Host $Message }
+    Add-LogEntry $full
+}
+
+function Write-OutBlock {
+    param([AllowEmptyString()][string]$Text = '')
+    $clean = $Text.Trim()
+    if ($clean) { Write-Host $clean }
+    Add-LogEntry $clean
+}
+
 function Wait-AnyKey {
     param([string]$Prompt = "`nPress any key to close...")
-    Write-Host $Prompt -ForegroundColor DarkGray
+    Write-Out $Prompt DarkGray
     try {
         if ($Host.Name -eq 'ConsoleHost') {
             $null = $Host.UI.RawUI.ReadKey('NoEcho,IncludeKeyDown')
@@ -64,6 +132,94 @@ function Add-Result {
     }) | Out-Null
 }
 
+function Stop-EpicProcesses {
+    param([string]$Reason = 'Closing Epic')
+
+    Write-Out "  $Reason" DarkYellow
+
+    $nameRx = '^(?i)(EpicGamesLauncher|EpicWebHelper|UnrealCEFSubProcess|EpicGamesUpdater|EpicGamesLauncherSetup|EOSOverlayRenderer|EpicOnlineServicesHost|EpicOnlineServicesUserHelper|EpicOnlineServicesInstallHelper)(\.exe)?$'
+    $needles = @(
+        '\Epic Games\Launcher\',
+        '\Program Files (x86)\Epic Games\',
+        '\com.epicgames.eglv2\',
+        '\com.epicgames.launcher\',
+        '\EpicOnlineServices\',
+        '\Epic Games\Epic Online Services\',
+        '\Epic Games\EOSOverlay\'
+    )
+
+    $ids = New-Object 'System.Collections.Generic.HashSet[int]'
+    $rows = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)
+    foreach ($row in $rows) {
+        if (-not $row -or $row.ProcessId -eq $PID) { continue }
+        $name = [string]$row.Name
+        if ($name -match $nameRx) {
+            [void]$ids.Add([int]$row.ProcessId)
+            continue
+        }
+        $blob = (([string]$row.ExecutablePath) + ' ' + ([string]$row.CommandLine)).Replace('/', '\')
+        foreach ($needle in $needles) {
+            if ($blob.IndexOf($needle, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+                [void]$ids.Add([int]$row.ProcessId)
+                break
+            }
+        }
+    }
+
+    if ($ids.Count -eq 0) {
+        Write-Out '  No Epic processes were running.' DarkGray
+    } else {
+        foreach ($procId in @($ids)) {
+            $proc = Get-Process -Id $procId -ErrorAction SilentlyContinue
+            $label = if ($proc) { $proc.ProcessName } else { 'pid' }
+            Write-Out "  Stopping $label ($procId)" DarkYellow
+            if (-not $WhatIf) {
+                Stop-Process -Id $procId -Force -ErrorAction SilentlyContinue
+            }
+        }
+        if (-not $WhatIf) { Start-Sleep -Milliseconds 700 }
+    }
+
+    foreach ($svcName in @('EpicOnlineServices', 'EpicGamesUpdater')) {
+        $svc = Get-Service -Name $svcName -ErrorAction SilentlyContinue
+        if (-not $svc -or $svc.Status -eq 'Stopped') { continue }
+        Write-Out "  Stopping service $svcName" DarkYellow
+        if (-not $WhatIf) {
+            Stop-Service -Name $svcName -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+function Close-EpicForLock {
+    param([string]$Description)
+    if ($WhatIf) { return }
+    if ($script:LockSweepDone) { return }
+    $script:LockSweepDone = $true
+    Stop-EpicProcesses -Reason "File still in use ($Description). Closing Epic."
+}
+
+function Remove-Tree {
+    param([string]$Path)
+    $removed = $false
+    $err = ''
+    try {
+        Remove-Item -LiteralPath $Path -Recurse -Force -ErrorAction Stop
+        $removed = $true
+    } catch {
+        $err = $_.Exception.Message
+        Get-ChildItem -LiteralPath $Path -Recurse -Force -ErrorAction SilentlyContinue |
+            ForEach-Object { try { $_.Attributes = 'Normal' } catch {} }
+        try {
+            Remove-Item -LiteralPath $Path -Recurse -Force -ErrorAction Stop
+            $removed = $true
+            $err = ''
+        } catch {
+            $err = $_.Exception.Message
+        }
+    }
+    return [PSCustomObject]@{ Removed = $removed; Error = $err }
+}
+
 function Remove-Junk {
     param(
         [string]$Path,
@@ -72,21 +228,22 @@ function Remove-Junk {
     )
 
     if (-not (Test-Path -LiteralPath $Path)) {
-        Write-Host "  [skip] $Description (not found)" -ForegroundColor DarkGray
+        Write-Out "  [skip] $Description (not found)" DarkGray
         return
     }
 
     $before = Get-TreeSizeBytes $Path
     $sizeMB = [math]::Round(($before / 1MB), 2)
-    if ($before -le 0 -and -not (Get-ChildItem -LiteralPath $Path -Force -ErrorAction SilentlyContinue)) {
-        Write-Host "  [skip] $Description (empty)" -ForegroundColor DarkGray
+    $hasChildren = $null -ne (Get-ChildItem -LiteralPath $Path -Force -ErrorAction SilentlyContinue | Select-Object -First 1)
+    if ($before -le 0 -and -not $hasChildren) {
+        Write-Out "  [skip] $Description (empty)" DarkGray
         if (-not $WhatIf) {
             Remove-Item -LiteralPath $Path -Recurse -Force -ErrorAction SilentlyContinue
         }
         return
     }
 
-    Write-Host "  [clean] $Description ($sizeMB MB)" -ForegroundColor Yellow
+    Write-Out "  [clean] $Description ($sizeMB MB)" Yellow
 
     if ($WhatIf) {
         $script:totalFreed += $sizeMB
@@ -94,17 +251,13 @@ function Remove-Junk {
         return
     }
 
-    try {
-        Remove-Item -LiteralPath $Path -Recurse -Force -ErrorAction Stop
-    } catch {
-        # Clear read-only / hidden and retry once
-        Get-ChildItem -LiteralPath $Path -Recurse -Force -ErrorAction SilentlyContinue |
-            ForEach-Object { $_.Attributes = 'Normal' }
-        try {
-            Remove-Item -LiteralPath $Path -Recurse -Force -ErrorAction Stop
-        } catch {
-            # fall through to leftover measurement
-        }
+    $attempt = Remove-Tree -Path $Path
+    $stillThere = Test-Path -LiteralPath $Path
+    if ($stillThere -and (Get-TreeSizeBytes $Path) -gt 0) {
+        $why = if ($attempt.Error) { $attempt.Error } else { 'file in use' }
+        Write-Out "  [lock] $Description ($why)" Yellow
+        Close-EpicForLock -Description $Description
+        $attempt = Remove-Tree -Path $Path
     }
 
     $after = 0L
@@ -134,26 +287,8 @@ function Remove-Junk {
         Path        = $Path
         LeftMB      = $leftMB
     }) | Out-Null
-    Write-Host "  [fail] $Description still has $leftMB MB (access denied or file in use)" -ForegroundColor Red
-}
-
-function Stop-LauncherProcesses {
-    $names = @(
-        'EpicGamesLauncher',
-        'EpicWebHelper',
-        'UnrealCEFSubProcess',
-        'EpicGamesUpdater',
-        'EpicGamesLauncherSetup'
-    )
-    foreach ($name in $names) {
-        $procs = Get-Process -Name $name -ErrorAction SilentlyContinue
-        if (-not $procs) { continue }
-        Write-Host "  Stopping $name..." -ForegroundColor DarkYellow
-        if (-not $WhatIf) {
-            $procs | Stop-Process -Force -ErrorAction SilentlyContinue
-        }
-    }
-    if (-not $WhatIf) { Start-Sleep -Milliseconds 400 }
+    $detail = if ($attempt.Error) { $attempt.Error } else { 'access denied or file in use' }
+    Write-Out "  [fail] $Description still has $leftMB MB ($detail)" Red
 }
 
 function Remove-LegacyShortcuts {
@@ -182,9 +317,9 @@ function Remove-LegacyShortcuts {
 function Remove-EmptyLegacyRoot {
     $root = 'C:\Program Files (x86)\Epic Games'
     if (-not (Test-Path -LiteralPath $root)) { return }
-    $left = Get-ChildItem -LiteralPath $root -Force -ErrorAction SilentlyContinue
+    $left = Get-ChildItem -LiteralPath $root -Force -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($left) { return }
-    Write-Host "  [clean] Empty legacy root $root" -ForegroundColor Yellow
+    Write-Out "  [clean] Empty legacy root $root" Yellow
     if ($WhatIf) {
         Add-Result -Description 'Empty legacy install root' -Path $root -SizeMB 0 -Action 'Would delete'
         return
@@ -193,7 +328,7 @@ function Remove-EmptyLegacyRoot {
         Remove-Item -LiteralPath $root -Force -ErrorAction Stop
         Add-Result -Description 'Empty legacy install root' -Path $root -SizeMB 0 -Action 'Deleted'
     } catch {
-        Write-Host "  [fail] Could not remove empty root $root" -ForegroundColor Red
+        Write-Out "  [fail] Could not remove empty root $root ($($_.Exception.Message))" Red
     }
 }
 
@@ -214,24 +349,31 @@ if (-not $WhatIf -and -not (Test-IsAdmin)) {
     Write-Host "Not running as Administrator. Program Files cleanup will fail until you reopen PowerShell with Run as administrator." -ForegroundColor Red
 }
 
-Write-Host "`n=== Epic Games Junk Cleaner ===" -ForegroundColor Cyan
-Write-Host "This always deletes the legacy launcher and leftover traces." -ForegroundColor Yellow
-Write-Host "It does not touch C:\Program Files\Epic Games (64-bit game installs) or your user game library.`n"
+Initialize-Log
+
+Write-Out "`n=== Epic Games Junk Cleaner ===" Cyan
+Write-Out "This always deletes the legacy launcher and leftover traces." Yellow
+Write-Out "It does not touch C:\Program Files\Epic Games (64-bit game installs) or your user game library."
+if ($script:LogPath) {
+    Write-Out "Log: $($script:LogPath) (newest entries at the top)" DarkGray
+}
+Write-Out ''
 
 if (-not $Force -and -not $WhatIf) {
     $confirm = Read-Host "Proceed with cleanup? (Y/N)"
+    Add-LogEntry "Proceed with cleanup? (Y/N) -> $confirm"
     if ($confirm -notmatch '^[Yy]') {
-        Write-Host "`nCancelled." -ForegroundColor Yellow
+        Write-Out "`nCancelled." Yellow
         Wait-AnyKey
         return
     }
 }
 
-Write-Host "`n[0] Closing launcher processes" -ForegroundColor Green
-Stop-LauncherProcesses
+Write-Out "`n[0] Closing launcher processes" Green
+Stop-EpicProcesses -Reason 'Closing Epic before cleanup'
 
 # ── 1. Redesigned launcher caches (com.epicgames.eglv2) ────────────────────
-Write-Host "`n[1] com.epicgames.eglv2 (redesigned launcher caches)" -ForegroundColor Green
+Write-Out "`n[1] com.epicgames.eglv2 (redesigned launcher caches)" Green
 $eglv2 = Join-Path $env:LOCALAPPDATA 'com.epicgames.eglv2'
 
 $targets = @(
@@ -255,7 +397,7 @@ foreach ($t in $targets) {
 }
 
 # ── 2. EOS overlay cache and service logs ──────────────────────────────────
-Write-Host "`n[2] EOS overlay cache and service logs" -ForegroundColor Green
+Write-Out "`n[2] EOS overlay cache and service logs" Green
 $epicLocal = Join-Path $env:LOCALAPPDATA 'Epic Games'
 
 Remove-Junk -Path "$epicLocal\eosoverlay\browsercache" -Description 'EOS Overlay browser cache' -Recreate
@@ -275,18 +417,18 @@ foreach ($dir in @(
 }
 
 # ── 3. Legacy launcher and traces (always) ─────────────────────────────────
-Write-Host "`n[3] Legacy launcher and traces" -ForegroundColor Magenta
+Write-Out "`n[3] Legacy launcher and traces" Magenta
 
 Remove-Junk -Path 'C:\Program Files (x86)\Epic Games\launcher' -Description 'Legacy Epic Games Launcher'
 Remove-EmptyLegacyRoot
 
 $traces = @(
-    @{ Path = (Join-Path $env:LOCALAPPDATA 'EpicGamesLauncher');              Desc = 'Legacy user data (EpicGamesLauncher)' }
-    @{ Path = (Join-Path $env:LOCALAPPDATA 'Epic Games\Launcher');             Desc = 'Legacy local Launcher folder' }
-    @{ Path = (Join-Path $env:LOCALAPPDATA 'Epic Games\EpicGamesLauncher');    Desc = 'Legacy EpicGamesLauncher user folder' }
-    @{ Path = (Join-Path $env:APPDATA 'EpicGamesLauncher');                     Desc = 'Legacy roaming EpicGamesLauncher' }
-    @{ Path = 'C:\ProgramData\Epic\EpicGamesLauncher';                          Desc = 'Legacy ProgramData EpicGamesLauncher' }
-    @{ Path = 'C:\ProgramData\Epic\UnrealEngineLauncher';                       Desc = 'Legacy UnrealEngineLauncher data' }
+    @{ Path = (Join-Path $env:LOCALAPPDATA 'EpicGamesLauncher');           Desc = 'Legacy user data (EpicGamesLauncher)' }
+    @{ Path = (Join-Path $env:LOCALAPPDATA 'Epic Games\Launcher');          Desc = 'Legacy local Launcher folder' }
+    @{ Path = (Join-Path $env:LOCALAPPDATA 'Epic Games\EpicGamesLauncher'); Desc = 'Legacy EpicGamesLauncher user folder' }
+    @{ Path = (Join-Path $env:APPDATA 'EpicGamesLauncher');                  Desc = 'Legacy roaming EpicGamesLauncher' }
+    @{ Path = 'C:\ProgramData\Epic\EpicGamesLauncher';                       Desc = 'Legacy ProgramData EpicGamesLauncher' }
+    @{ Path = 'C:\ProgramData\Epic\UnrealEngineLauncher';                    Desc = 'Legacy UnrealEngineLauncher data' }
 )
 
 foreach ($t in $traces) {
@@ -296,28 +438,31 @@ foreach ($t in $traces) {
 Remove-LegacyShortcuts
 
 # ── Report ─────────────────────────────────────────────────────────────────
-Write-Host "`n=== Cleanup Report ===" -ForegroundColor Cyan
+Write-Out "`n=== Cleanup Report ===" Cyan
 
 if ($deletedItems.Count -eq 0 -and $failedItems.Count -eq 0) {
-    Write-Host "Nothing was found to clean." -ForegroundColor Yellow
+    Write-Out "Nothing was found to clean." Yellow
 } elseif ($deletedItems.Count -gt 0) {
-    $deletedItems | Format-Table -AutoSize Description, @{ Label = 'Size (MB)'; Expression = { '{0:N2}' -f $_.SizeMB } }, Action
-    Write-Host "Total space $($(if ($WhatIf) { 'that would be' } else { 'regained' })): " -NoNewline
-    Write-Host ("{0:N2} MB" -f $totalFreed) -ForegroundColor Green
+    $table = $deletedItems | Format-Table -AutoSize Description, @{ Label = 'Size (MB)'; Expression = { '{0:N2}' -f $_.SizeMB } }, Action | Out-String
+    Write-OutBlock $table
+    $verb = if ($WhatIf) { 'that would be' } else { 'regained' }
+    Write-Out "Total space ${verb}: " -NoNewline
+    Write-Out ("{0:N2} MB" -f $totalFreed) Green
 }
 
 if ($failedItems.Count -gt 0) {
-    Write-Host "`nCould not fully remove:" -ForegroundColor Red
-    $failedItems | Format-Table -AutoSize Description, @{ Label = 'Left (MB)'; Expression = { '{0:N2}' -f $_.LeftMB } }, Path
+    Write-Out "`nCould not fully remove:" Red
+    $failTable = $failedItems | Format-Table -AutoSize Description, @{ Label = 'Left (MB)'; Expression = { '{0:N2}' -f $_.LeftMB } }, Path | Out-String
+    Write-OutBlock $failTable
     if (-not (Test-IsAdmin)) {
-        Write-Host "Re-run this script from an elevated PowerShell window." -ForegroundColor Yellow
+        Write-Out "Re-run this script from an elevated PowerShell window." Yellow
     } else {
-        Write-Host "A file is still in use. Close Epic games and run the script again." -ForegroundColor Yellow
+        Write-Out "Epic was closed, but a file is still locked." Yellow
     }
 }
 
 if (-not $WhatIf -and $deletedItems.Count -gt 0) {
-    Write-Host "`nRelaunch the Epic Games Launcher. Caches will rebuild as needed." -ForegroundColor Gray
+    Write-Out "`nRelaunch the Epic Games Launcher. Caches will rebuild as needed." Gray
 }
 
 Wait-AnyKey
