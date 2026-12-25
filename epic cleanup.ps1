@@ -6,8 +6,7 @@
 # Closes on any key.
 
 param(
-    [switch]$WhatIf,
-    [switch]$Force
+    [switch]$WhatIf
 )
 
 $ErrorActionPreference = 'Continue'
@@ -337,7 +336,6 @@ if (-not $WhatIf -and -not (Test-IsAdmin)) {
     if ($PSCommandPath) {
         Write-Host "Administrator rights are required to delete the legacy launcher. Relaunching elevated..." -ForegroundColor Yellow
         $argLine = "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`""
-        if ($Force) { $argLine += ' -Force' }
         try {
             Start-Process -FilePath 'powershell.exe' -Verb RunAs -ArgumentList $argLine -ErrorAction Stop | Out-Null
         } catch {
@@ -358,16 +356,6 @@ if ($script:LogPath) {
     Write-Out "Log: $($script:LogPath) (newest entries at the top)" DarkGray
 }
 Write-Out ''
-
-if (-not $Force -and -not $WhatIf) {
-    $confirm = Read-Host "Proceed with cleanup? (Y/N)"
-    Add-LogEntry "Proceed with cleanup? (Y/N) -> $confirm"
-    if ($confirm -notmatch '^[Yy]') {
-        Write-Out "`nCancelled." Yellow
-        Wait-AnyKey
-        return
-    }
-}
 
 Write-Out "`n[0] Closing launcher processes" Green
 Stop-EpicProcesses -Reason 'Closing Epic before cleanup'
